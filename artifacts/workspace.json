@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid65627",
+  "B": "/home/dev/feedback/uid65627",
+  "sha": "47b9417331ee4e65bbcba5ee98bb10d0d418e27a",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "paramiko",
+    "repo": "paramiko",
+    "sha": "47b9417331ee4e65bbcba5ee98bb10d0d418e27a"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "paramiko",
+    "cloneUrl": "https://github.com/RobertaWilde/paramiko.git"
+  },
+  "at": "2026-12-02T23:16:33.546Z"
+}

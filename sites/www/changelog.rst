@@ -2,6 +2,21 @@
 Changelog
 =========
 
+- :feature:`-` Added channel send-window backpressure and stall detection.
+  When a peer stops reading, `paramiko.channel.Channel` writes could block
+  forever on an exhausted SSH channel window with no way to tell whether the
+  peer was merely slow or had stalled entirely. New
+  `paramiko.channel.Channel.set_stall_timeout` /
+  `paramiko.channel.Channel.get_stall_timeout` methods bound how long a write
+  (``send``, ``sendall`` and the stderr/file-like variants) may wait
+  continuously with a zero outbound window. Once the threshold elapses, the
+  write raises the new `paramiko.ssh_exception.ChannelStallTimeout` (a
+  subclass of both ``socket.timeout`` and
+  `paramiko.ssh_exception.SSHException`, so existing ``except socket.timeout``
+  handlers keep working). Window adjustments from a still-reading peer -- no
+  matter how slowly -- reset the timer, so only genuinely stalled peers
+  trigger it. Stall detection is opt-in and defaults to off (``None``),
+  preserving the historical behavior.
 - :release:`5.1.0 <2026-10-17>`
 - :release:`5.0.1 <2026-10-17>`
 - :bug:`2462` (w/ earlier fix attempts :issue:`2475` and :issue:`2465`) An API

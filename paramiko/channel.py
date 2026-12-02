@@ -42,7 +42,7 @@ from paramiko.common import (
     cMSG_CHANNEL_CLOSE,
 )
 from paramiko.message import Message
-from paramiko.ssh_exception import SSHException
+from paramiko.ssh_exception import ChannelStallTimeout, SSHException
 from paramiko.file import BufferedFile
 from paramiko.buffered_pipe import BufferedPipe, PipeTimeout
 from paramiko import pipe
@@ -132,6 +132,13 @@ class Channel(ClosingContextManager):
         self.combine_stderr = False
         self.exit_status = -1
         self.origin_addr = None
+        # Maximum time a write may stay blocked waiting for the remote side
+        # to replenish the outbound window before the peer is considered
+        # stalled.  ``None`` disables stall detection (legacy behavior).
+        self.stall_timeout = None
+        # Timestamp of when the current zero-window wait started, ``None``
+        # when the window has space.  Only touched while holding self.lock.
+        self._stall_since = None
 
     def __del__(self):
         try:
@@ -609,6 +616,49 @@ class Channel(ClosingContextManager):
         """
         return self.timeout
 
+    def set_stall_timeout(self, timeout):
+        """
+        Set a stall timeout for write operations.
+
+        A write (via `send`, `sendall`, `send_stderr`, `sendall_stderr` or
+        the file-like objects returned by `makefile` / `makefile_stdin`)
+        normally blocks when the remote side's receive window is exhausted,
+        waiting for the peer to send a ``SSH_MSG_CHANNEL_WINDOW_ADJUST``
+        message.  If no such window adjustment arrives while the channel is
+        open, the write could otherwise block forever -- even if the peer
+        process is still connected but has simply stopped reading.
+
+        The stall timeout bounds how long a write may remain in that
+        zero-window state.  Once it elapses, the in-progress write raises
+        `.ChannelStallTimeout` (a subclass of both ``socket.timeout`` and
+        `.SSHException`) instead of blocking indefinitely.  A peer that
+        keeps reading (window adjustments keep arriving) is never treated as
+        stalled, no matter how slow it is: only the *continuous* time spent
+        waiting with a fully exhausted window counts.
+
+        This is independent of the timeout configured via `settimeout`,
+        which bounds each individual blocking operation.  When both are set,
+        whichever expires first triggers an exception.
+
+        :param float timeout:
+            maximum number of seconds a write may stay blocked on an
+            exhausted send window before raising `.ChannelStallTimeout`.
+            A value of ``None`` (the default) disables stall detection and
+            preserves the historical, potentially unbounded, behavior.
+
+        .. versionadded:: 5.2
+        """
+        self.stall_timeout = timeout
+
+    def get_stall_timeout(self):
+        """
+        Return the stall timeout in seconds set by `set_stall_timeout`, or
+        ``None`` if stall detection is disabled.
+
+        .. versionadded:: 5.2
+        """
+        return self.stall_timeout
+
     def setblocking(self, blocking):
         """
         Set blocking or non-blocking mode of the channel: if ``blocking`` is 0,
@@ -791,6 +841,9 @@ class Channel(ClosingContextManager):
 
         :raises socket.timeout: if no data could be sent before the timeout set
             by `settimeout`.
+        :raises ChannelStallTimeout: if the remote send window stays
+            exhausted for longer than the timeout set by
+            `set_stall_timeout`.
         """
 
         m = Message()
@@ -812,6 +865,9 @@ class Channel(ClosingContextManager):
 
         :raises socket.timeout:
             if no data could be sent before the timeout set by `settimeout`.
+        :raises ChannelStallTimeout:
+            if the remote send window stays exhausted for longer than the
+            timeout set by `set_stall_timeout`.
 
         .. versionadded:: 1.1
         """
@@ -832,6 +888,9 @@ class Channel(ClosingContextManager):
 
         :raises socket.timeout:
             if sending stalled for longer than the timeout set by `settimeout`.
+        :raises ChannelStallTimeout:
+            if the remote send window stays exhausted for longer than the
+            timeout set by `set_stall_timeout`.
         :raises socket.error:
             if an error occurred before the entire string was sent.
 
@@ -856,6 +915,9 @@ class Channel(ClosingContextManager):
 
         :raises socket.timeout:
             if sending stalled for longer than the timeout set by `settimeout`.
+        :raises ChannelStallTimeout:
+            if the remote send window stays exhausted for longer than the
+            timeout set by `set_stall_timeout`.
         :raises socket.error:
             if an error occurred before the entire string was sent.
 
@@ -1064,6 +1126,9 @@ class Channel(ClosingContextManager):
             if self.ultra_debug:
                 self._log(DEBUG, "window up {}".format(nbytes))
             self.out_window_size += nbytes
+            # The peer is making progress reading our data, so any stall
+            # timer currently running is no longer relevant.
+            self._stall_since = None
             self.out_buffer_cv.notify_all()
         finally:
             self.lock.release()
@@ -1226,6 +1291,7 @@ class Channel(ClosingContextManager):
     def _set_closed(self):
         # you are holding the lock.
         self.closed = True
+        self._stall_since = None
         self.in_buffer.close()
         self.in_stderr_buffer.close()
         self.out_buffer_cv.notify_all()
@@ -1309,15 +1375,48 @@ class Channel(ClosingContextManager):
             # loop here in case we get woken up but a different thread has
             # filled the buffer
             timeout = self.timeout
+            stall_timeout = self.stall_timeout
+            if self._stall_since is None:
+                self._stall_since = time.time()
             while self.out_window_size == 0:
                 if self.closed or self.eof_sent:
+                    self._stall_since = None
                     return 0
                 then = time.time()
-                self.out_buffer_cv.wait(timeout)
+                # Bound each condition-variable wait by whichever deadline
+                # is nearest: the per-operation timeout or the stall
+                # timeout.  Waiting in finite slices even when both are
+                # unbounded is unnecessary; only slice when one is set.
+                wait_timeout = timeout
+                if stall_timeout is not None:
+                    stall_remaining = stall_timeout - (
+                        time.time() - self._stall_since
+                    )
+                    if stall_remaining <= 0.0:
+                        self._stall_since = None
+                        raise ChannelStallTimeout(
+                            "Channel send window stayed exhausted for "
+                            "{} seconds; the remote side appears to have "
+                            "stopped reading.".format(stall_timeout)
+                        )
+                    if wait_timeout is None:
+                        wait_timeout = stall_remaining
+                    else:
+                        wait_timeout = min(wait_timeout, stall_remaining)
+                self.out_buffer_cv.wait(wait_timeout)
+                elapsed = time.time() - then
                 if timeout is not None:
-                    timeout -= time.time() - then
+                    timeout -= elapsed
                     if timeout <= 0.0:
                         raise socket.timeout()
+                if stall_timeout is not None and self.out_window_size == 0:
+                    if time.time() - self._stall_since >= stall_timeout:
+                        self._stall_since = None
+                        raise ChannelStallTimeout(
+                            "Channel send window stayed exhausted for "
+                            "{} seconds; the remote side appears to have "
+                            "stopped reading.".format(stall_timeout)
+                        )
         # we have some window to squeeze into
         if self.closed or self.eof_sent:
             return 0
@@ -1326,6 +1425,13 @@ class Channel(ClosingContextManager):
         if self.out_max_packet_size - 64 < size:
             size = self.out_max_packet_size - 64
         self.out_window_size -= size
+        if self.out_window_size == 0:
+            # Next write will have to wait; start the stall clock then so the
+            # waiting duration (not the time spent sending) is measured.
+            if self._stall_since is None:
+                self._stall_since = time.time()
+        else:
+            self._stall_since = None
         if self.ultra_debug:
             self._log(DEBUG, "window down to {}".format(self.out_window_size))
         return size

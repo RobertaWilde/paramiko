@@ -57,6 +57,7 @@ from paramiko.ssh_exception import (
     BadAuthenticationType,
     BadHostKeyException,
     ChannelException,
+    ChannelStallTimeout,
     ConfigParseError,
     CouldNotCanonicalize,
     IncompatiblePeer,

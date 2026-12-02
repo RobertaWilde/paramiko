@@ -112,6 +112,29 @@ class ChannelException(SSHException):
         return "ChannelException({!r}, {!r})".format(self.code, self.text)
 
 
+class ChannelStallTimeout(socket.timeout, SSHException):
+    """
+    Exception raised when a write to a `.Channel` cannot make progress
+    because the remote side stops replenishing the channel's send window.
+
+    Unlike the generic ``socket.timeout`` raised when a per-operation
+    timeout (`.Channel.settimeout`) elapses, this exception signals a
+    *stall*: the peer is still connected but is not reading (or is reading
+    too slowly), so the outbound window stays at zero and no data can be
+    sent until the configured stall timeout (`.Channel.set_stall_timeout`)
+    expires.
+
+    It subclasses ``socket.timeout`` so existing code that catches
+    ``socket.timeout`` around channel writes keeps working unchanged, while
+    code that needs to distinguish a stalled peer from an ordinary
+    per-operation timeout may catch this class explicitly.
+
+    .. versionadded:: 5.2
+    """
+
+    pass
+
+
 class BadHostKeyException(SSHException):
     """
     The host key given by the SSH server did not match what we were expecting.
